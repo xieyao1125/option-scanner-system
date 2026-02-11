@@ -1,0 +1,221 @@
+"""
+策略执行引擎 - 安全沙箱执行
+"""
+import re
+import math
+from typing import Dict, Any, Tuple
+from app.core.logger import logger
+
+
+class StrategyExecutor:
+    """策略执行器 - 使用安全的沙箱环境"""
+
+    # 允许的内置函数白名单
+    ALLOWED_BUILTINS = {
+        'abs': abs,
+        'min': min,
+        'max': max,
+        'round': round,
+        'int': int,
+        'float': float,
+        'str': str,
+        'bool': bool,
+        'len': len,
+        'range': range,
+        'sum': sum,
+        'Math': math,  # 数学函数
+    }
+
+    # 危险关键字黑名单
+    DANGEROUS_KEYWORDS = [
+        'import', 'eval', 'exec', 'compile', '__import__',
+        'open', 'file', 'input', 'raw_input',
+        'reload', 'execfile', 'globals', 'locals',
+        'vars', 'dir', 'getattr', 'setattr', 'delattr',
+        'hasattr', '__', 'os', 'sys', 'subprocess'
+    ]
+
+    @classmethod
+    def validate_code(cls, code: str) -> Tuple[bool, str]:
+        """
+        验证代码安全性
+        
+        Args:
+            code: 策略代码
+            
+        Returns:
+            (是否安全, 错误信息)
+        """
+        # 检查危险关键字（使用单词边界匹配）
+        import re
+        for keyword in cls.DANGEROUS_KEYWORDS:
+            # 使用正则表达式匹配完整单词，避免误判
+            pattern = r'\b' + re.escape(keyword) + r'\b'
+            if re.search(pattern, code):
+                return False, f"代码包含危险关键字: {keyword}"
+        
+        # 检查是否包含必要的返回值
+        if 'signal' not in code:
+            return False, "策略代码必须设置 signal 变量"
+        
+        if 'msg' not in code:
+            return False, "策略代码必须设置 msg 变量"
+        
+        return True, ""
+
+    @classmethod
+    def execute(cls, code: str, context: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        在安全沙箱中执行策略代码
+        
+        Args:
+            code: 策略代码
+            context: 执行上下文（股票数据）
+            
+        Returns:
+            执行结果 {signal, msg, success, error}
+        """
+        try:
+            # 1. 验证代码安全性
+            is_safe, error_msg = cls.validate_code(code)
+            if not is_safe:
+                logger.warning(f"策略代码不安全: {error_msg}")
+                return {
+                    "signal": "HOLD",
+                    "msg": "策略执行失败",
+                    "success": False,
+                    "error": error_msg
+                }
+
+            # 2. 准备执行环境
+            # 创建受限的全局命名空间
+            safe_globals = {
+                '__builtins__': cls.ALLOWED_BUILTINS,
+                'Math': math,
+            }
+            
+            # 创建本地命名空间，注入上下文变量
+            safe_locals = {**context}
+            
+            # 3. 转换 JavaScript 风格代码为 Python
+            python_code = cls._convert_js_to_python(code)
+            
+            # 4. 执行代码
+            exec(python_code, safe_globals, safe_locals)
+            
+            # 5. 提取结果
+            signal = safe_locals.get('signal', 'HOLD')
+            msg = safe_locals.get('msg', '无信号')
+            
+            # 6. 验证信号值
+            if signal not in ['BUY', 'SELL', 'HOLD']:
+                logger.warning(f"无效的信号值: {signal}")
+                return {
+                    "signal": "HOLD",
+                    "msg": "策略返回了无效的信号",
+                    "success": False,
+                    "error": f"signal 必须是 BUY/SELL/HOLD，当前值: {signal}"
+                }
+            
+            logger.info(f"策略执行成功: signal={signal}, msg={msg}")
+            return {
+                "signal": signal,
+                "msg": str(msg),
+                "success": True,
+                "error": None
+            }
+            
+        except Exception as e:
+            error_msg = str(e)
+            logger.error(f"策略执行异常: {error_msg}")
+            return {
+                "signal": "HOLD",
+                "msg": "策略执行出错",
+                "success": False,
+                "error": error_msg
+            }
+
+    @staticmethod
+    def _convert_js_to_python(code: str) -> str:
+        """
+        将 JavaScript 风格代码转换为 Python
+        
+        Args:
+            code: JavaScript 风格代码
+            
+        Returns:
+            Python 代码
+        """
+        # 移除 const/let/var 声明
+        code = re.sub(r'\b(const|let|var)\s+', '', code)
+        
+        # 转换注释
+        code = re.sub(r'//(.*?)$', r'#\1', code, flags=re.MULTILINE)
+        
+        # 转换 && 为 and
+        code = code.replace('&&', ' and ')
+        
+        # 转换 || 为 or
+        code = code.replace('||', ' or ')
+        
+        # 转换 === 为 ==
+        code = code.replace('===', '==')
+        
+        # 转换 !== 为 !=
+        code = code.replace('!==', '!=')
+        
+        # 移除分号
+        code = code.replace(';', '')
+        
+        # 转换 if/else if/else 后的 { 为 :
+        code = re.sub(r'\)\s*\{', '):', code)
+        code = re.sub(r'else\s*\{', 'else:', code)
+        
+        # 移除右大括号 }
+        code = code.replace('}', '')
+        
+        # 转换 else if 为 elif
+        code = code.replace('else if', 'elif')
+        
+        return code
+
+    @classmethod
+    def get_available_variables(cls) -> Dict[str, str]:
+        """
+        获取可用的上下文变量说明
+        
+        Returns:
+            变量名: 说明
+        """
+        return {
+            # 价格数据
+            "price": "当前价格",
+            "open": "开盘价",
+            "close": "收盘价",
+            "high": "最高价",
+            "low": "最低价",
+            
+            # 成交量
+            "volume": "当前成交量",
+            "avgVolume": "平均成交量",
+            
+            # 均线
+            "ma5": "5日均线",
+            "ma10": "10日均线",
+            "ma20": "20日均线",
+            "ma60": "60日均线",
+            
+            # 技术指标
+            "rsi": "RSI指标",
+            "macd": "MACD值",
+            "macd_signal": "MACD信号线",
+            "macd_hist": "MACD柱状图",
+            "kdj_k": "KDJ-K值",
+            "kdj_d": "KDJ-D值",
+            "kdj_j": "KDJ-J值",
+            
+            # 持仓信息
+            "position": "当前持仓数量",
+            "cash": "可用资金",
+            "cost": "持仓成本",
+        }
